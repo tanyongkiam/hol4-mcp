@@ -910,7 +910,7 @@ fun extract_tc_goal_json_named name (q : term frag list) =
            constant the rollback below retires: no elision, every type. *)
         val _ = result :=
                   Lib.with_flag (Globals.max_print_depth, ~1)
-                    (Lib.with_flag (Globals.show_types, true) term_to_string) t
+                    (HOLFlags.with_bflags [(Parse.show_types, true)] term_to_string) t
         val _ = ((drop_all(); ()) handle _ => ())
       in
         raise MCP_TC_Rollback
@@ -966,7 +966,7 @@ fun extract_resume_goal_json suspension_name label_name =
   let
     val (asms, concl) = resume_goal_terms suspension_name label_name
     fun typed_term_to_string t =
-      Lib.with_flag (Globals.show_types, true) term_to_string t
+      HOLFlags.with_bflags [(Parse.show_types, true)] term_to_string t
     val json = "{\"asms\":" ^ json_string_array (map typed_term_to_string asms) ^
                ",\"goal\":" ^ json_string (typed_term_to_string concl) ^ "}"
   in
