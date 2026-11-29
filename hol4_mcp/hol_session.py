@@ -49,6 +49,11 @@ _FAILURE_RE = re.compile(
 BUSY_TEXT = ("HOL is still busy with an earlier command that did not stop on "
              "SIGINT.")
 
+# `hol4mcp_step_mark (batch, k)` (sml_helpers/tactic_prefix.sml) prints one
+# before step k of a replay or check runs.
+_STEP_MARK_RE = re.compile(rb"HOL4MCP_STEP (\d+) (\d+)\n")
+_STEP_MARK_LINE_RE = re.compile(r"HOL4MCP_STEP \d+ \d+\n?")
+
 MIN_DEFAULT_MAXHEAP_MB = 8192
 
 
@@ -117,6 +122,10 @@ class HOLSession:
         self.maxheap_mb: int | None = None  # effective limit of the live process
         self.failure_evidence = FailureEvidence()
         self.request_context: dict = {}
+        # The step marks of the reply being read: (batch, step, perf_counter
+        # when it arrived), in order. Each send starts a new list.
+        self.step_marks: list[tuple[int, int, float]] = []
+        self._marks_end = 0
 
     async def start(self) -> str:
         """Start HOL subprocess."""
@@ -304,6 +313,7 @@ class HOLSession:
                         f"may stop it; hol_stop ends the session (the next call "
                         f"restarts HOL and reloads the prefix).")
             await self._drain_pipe()
+            self.step_marks = []
             await self._write_command(sml_code)
 
             try:
@@ -402,21 +412,36 @@ class HOLSession:
         return output
 
     async def _read_response(self, timeout: float) -> str:
-        """Read until null terminator, return all segments joined."""
+        """Read until null terminator, return all segments joined, without
+        their step marks (which `step_marks` records as they arrive)."""
         self._buffer = b""
+        self._marks_end = 0
         async def read_loop():
             while not self._buffer.endswith(b'\0'):
                 chunk = await self.process.stdout.read(65536)
                 if not chunk:
                     raise RuntimeError(await self._death_reason())
+                scanned = max(0, len(self._buffer) - 40)
                 self._buffer += chunk
+                if b"HOL4MCP_STEP " in self._buffer[scanned:]:
+                    self._note_step_marks(scanned)
 
             parts = self._buffer.split(b'\0')
             self._last_raw, self._buffer = self._buffer, b""
             result = "\n".join(p.decode("utf-8", errors="replace") for p in parts if p)
+            if "HOL4MCP_STEP " in result:
+                result = _STEP_MARK_LINE_RE.sub("", result)
             return strip_ansi(result) if self.strip_ansi else result
 
         return await asyncio.wait_for(read_loop(), timeout=timeout)
+
+    def _note_step_marks(self, start: int) -> None:
+        """Record the complete step marks in the buffer from byte `start` on
+        that are not recorded yet."""
+        now = time.perf_counter()
+        for mark in _STEP_MARK_RE.finditer(self._buffer, max(start, self._marks_end)):
+            self.step_marks.append((int(mark.group(1)), int(mark.group(2)), now))
+            self._marks_end = mark.end()
 
     async def _death_reason(self) -> str:
         """Diagnostic for unexpected HOL death. Detects memcg OOM."""

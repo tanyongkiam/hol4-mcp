@@ -13,6 +13,9 @@ Two things every hook needs and none should reimplement:
   would hide the goal-display markers hooks match on (H16's `⅋ᵣ`), and
   re-encoding a dict as JSON would turn its newlines into `\\n`, breaking
   line-anchored patterns.
+- `is_non_verdict(text)` — whether a navigation/check reply carries no verdict
+  on the proof (STILL RUNNING, REFUSED, INTERRUPTED, ...): a hook that reads
+  verdicts leaves its state untouched on one.
 - `latest_user_message(payload)` — the text of the newest turn the user typed
   in the session transcript, for the consent-gated PreToolUse hooks. Tool
   results and harness-written lines (the compaction summary, request copies,
@@ -297,6 +300,18 @@ def _strings(v):
 def output_text(payload):
     """A PostToolUse tool result flattened to one searchable string."""
     return "\n".join(s for key in RESULT_KEYS for s in _strings(payload.get(key)))
+
+
+# How a hol4 navigation or check reply says it carries no verdict on the
+# proof: its job is still running, or it was refused, replaced, stopped or
+# out of its wait= before it finished.
+NON_VERDICT_RE = re.compile(
+    r"^(STILL RUNNING|REFUSED|SUPERSEDED|INTERRUPTED|STOPPED|WAIT EXPIRED): ", re.M)
+
+
+def is_non_verdict(text):
+    """True for a reply that says nothing about the proof (NON_VERDICT_RE)."""
+    return NON_VERDICT_RE.search(text) is not None
 
 
 def _is_tool_result_only(content):

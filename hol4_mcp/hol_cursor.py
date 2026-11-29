@@ -283,7 +283,8 @@ def _is_hol_error(output: str) -> bool:
 
 
 # Sends that run the CALLER's own proof work, as opposed to loading the prefix.
-_REPLAY_CMD_RE = re.compile(r'^\s*(ef\s*\(|gf\s|e\s*\(|goals_json)')
+_REPLAY_CMD_RE = re.compile(
+    r'^\s*(ef\s*\(|gf\s|e\s*\(|goals_json|val _ = hol4mcp_step_mark)')
 
 
 def _step_label(cmd: str, limit: int = 60) -> str:
@@ -679,6 +680,20 @@ class FileProofCursor:
         # Per-step cost of the last step-by-step replay:
         # (step index, elapsed seconds, "ok" | "budget" | "failed").
         self._step_costs: list[tuple[int, float, str]] = []
+        # The tactic steps being sent now, for `running_item`: the theorem,
+        # the plan index of the first, their commands, the batch their step
+        # marks carry (None for one step sent alone, which carries none),
+        # when the send began, and the number shown for plan index 0. None
+        # while no step is being sent.
+        self._steps_running: dict | None = None
+        self._mark_batch = 0
+        # Seconds each step last took, by (theorem, command), and each
+        # edited prefix item that ran to its end, by the hash of its text.
+        self._step_seconds: dict[tuple[str, str], float] = {}
+        self._item_seconds: dict[str, float] = {}
+        # The text this cursor first read: an item of the prefix found in it
+        # verbatim is one the session has not edited.
+        self._first_content: str | None = None
 
         # Oracle tags per theorem from verify_all_proofs.
         # e.g. {"thm_c": ["cheat"]} means thm_c transitively depends on a cheat.
@@ -988,6 +1003,8 @@ class FileProofCursor:
 
         self._content = content
         self._content_hash = content_hash
+        if self._first_content is None:
+            self._first_content = content
         self._line_starts = build_line_starts(content)
         self._theorems = parse_theorems(content)
         self._local_blocks = parse_local_blocks(content)
@@ -2474,18 +2491,30 @@ class FileProofCursor:
 
     async def _send_phase(self, content: str, timeout: float, phase: str,
                           item: str = "", start_line: int = 0,
-                          end_line: int = 0) -> str:
+                          end_line: int = 0, edited: bool | None = None) -> str:
+        """Send one prefix item, recorded as the active phase. `edited`: the
+        item's text was changed since this cursor first read the file (by
+        default, whether `content` is absent from that text)."""
+        if edited is None:
+            edited = (phase in self._CAPTURED_PHASES and self._first_content is not None
+                      and content not in self._first_content)
+        digest = self._compute_hash(content) if edited else None
         self._phase = {"phase": phase, "item": item, "file": str(self.file),
                        "start_line": start_line, "end_line": end_line,
                        "started": time.perf_counter(), "budget": timeout,
-                       "active": True, "interrupted": False}
+                       "active": True, "interrupted": False, "edited": edited,
+                       "took": self._item_seconds.get(digest)}
         previous_context = getattr(self.session, "request_context", {})
         self.session.request_context = self._phase
         try:
             if phase in self._CAPTURED_PHASES:
                 await self._capture_bindings(
                     content, top_level=phase == "top-level SML/translation")
-            return await self.session.send(content, timeout=timeout)
+            started = time.perf_counter()
+            result = await self.session.send(content, timeout=timeout)
+            if digest is not None and not result.startswith("TIMEOUT"):
+                self._item_seconds[digest] = time.perf_counter() - started
+            return result
         except asyncio.CancelledError:
             self._phase["interrupted"] = True
             raise
@@ -2673,11 +2702,18 @@ class FileProofCursor:
                     if block_end > current_line:
                         block_content = '\n'.join(content_lines[self._line_to_idx(current_line):self._line_to_idx(block_end)])
                         if block_content.strip():
+                            # The per-theorem budget for each theorem in the
+                            # block, as for a theorem outside one.
+                            block_timeout = PER_THEOREM_TIMEOUT * max(1, len(block_thms))
+                            if timeout:
+                                block_timeout = min(timeout, block_timeout)
                             result = await self._send_phase(
-                                block_content, timeout, "local SML block",
+                                block_content, block_timeout, "local SML block",
                                 start_line=max(1, current_line), end_line=block_end - 1)
                             if _is_fatal_hol_error(result):
-                                return f"Error executing file content: {_format_context_error(result)}"
+                                return (f"Error executing file content (local block, lines "
+                                        f"{max(1, current_line)}-{block_end - 1}): "
+                                        f"{_format_context_error(result)}")
                             if _is_hol_error(result):
                                 for bt in block_thms:
                                     err = await self._handle_theorem_error(bt, result)
@@ -2891,12 +2927,136 @@ class FileProofCursor:
                 return i
         return limit
 
-    async def _send_step_batch(self, cmds: list[str]) -> bool:
+    async def _send_steps(self, cmds: list[str], first: int, timeout: float,
+                          theorem: str | None = None) -> str:
+        """Send the plan's steps `first`, `first`+1, ... (`cmds`) as one
+        command, each preceded by its step mark, so `running_item` can say
+        which step runs and since when; then record what each step took.
+        A step that raises or does not compile ends the command: HOL runs
+        nothing after it."""
+        theorem = theorem or self._active_theorem or ""
+        self._mark_batch += 1
+        batch = self._mark_batch
+        text = "".join(f"val _ = hol4mcp_step_mark ({batch}, {first + i});\n{cmd}"
+                       for i, cmd in enumerate(cmds))
+        result = await self._send_running(text, timeout, theorem, first, cmds, batch)
+        self._note_marked_seconds(theorem, first, cmds, batch, _is_hol_error(result))
+        return result
+
+    async def _send_running(self, text: str, timeout: float, theorem: str,
+                            first: int, cmds: list[str], batch: int | None,
+                            numbered_from: int = 0,
+                            plan_indices: list[int] | None = None,
+                            eligible: bool = True) -> str:
+        """Send `text`, which runs the steps `cmds` from plan index `first`
+        (or, given `plan_indices`, cmds[k] at plan index plan_indices[k]),
+        recorded meanwhile for `running_item`, which numbers cmds[0] as
+        `numbered_from` and reports them `eligible` or not."""
+        if isinstance(getattr(self.session, "step_marks", None), list):
+            self.session.step_marks = []    # the previous reply's
+        self._steps_running = {"theorem": theorem, "first": first, "cmds": cmds,
+                               "batch": batch, "started": time.perf_counter(),
+                               "numbered_from": numbered_from,
+                               "plan_indices": plan_indices, "eligible": eligible}
+        try:
+            return await self.session.send(text, timeout=timeout)
+        finally:
+            self._steps_running = None
+
+    def _note_marked_seconds(self, theorem: str, first: int, cmds: list[str],
+                             batch: int, failed: bool) -> None:
+        """What each step of the send just read took, from its step marks;
+        the last one's only when the send succeeded."""
+        ended = time.perf_counter()
+        marks = [(k, t) for b, k, t in getattr(self.session, "step_marks", None) or []
+                 if b == batch]
+        for n, (k, t) in enumerate(marks):
+            if not 0 <= k - first < len(cmds):
+                continue
+            if n + 1 < len(marks):
+                self._step_seconds[(theorem, cmds[k - first])] = marks[n + 1][1] - t
+            elif not failed:
+                self._step_seconds[(theorem, cmds[k - first])] = ended - t
+
+    async def _send_one_step(self, cmd: str, index: int, timeout: float,
+                             theorem: str | None = None) -> str:
+        """Send one step alone, recorded for `running_item` and costed."""
+        theorem = theorem or self._active_theorem or ""
+        started = time.perf_counter()
+        result = await self._send_running(cmd, timeout, theorem, index, [cmd], None)
+        if not _is_hol_error(result):
+            self._step_seconds[(theorem, cmd)] = time.perf_counter() - started
+        return result
+
+    def running_item(self) -> dict | None:
+        """What the navigation or check is running now, from state kept in
+        Python (no HOL command): {"what", "started" (perf_counter),
+        "eligible", "factor", "took"}, or None between items. `eligible`:
+        it may be reported as possibly looping — the target theorem's steps,
+        and prefix items edited since this cursor first read the file, never
+        startup, a dependency load or an unedited item. `factor` scales the
+        caller's threshold; `took` is what the same step took last time."""
+        run = self._steps_running
+        if run is not None:
+            if run["batch"] is None:
+                index, started = run["first"], run["started"]
+            else:
+                marks = [(k, t) for b, k, t in
+                         getattr(self.session, "step_marks", None) or []
+                         if b == run["batch"]]
+                if not marks:
+                    return None
+                index, started = marks[-1]
+            what = f"{run['theorem']} step {index + run['numbered_from']}"
+            thm = self._get_theorem(run["theorem"])
+            at = index
+            if run["plan_indices"] is not None:
+                at = run["plan_indices"][index] if 0 <= index < len(run["plan_indices"]) else -1
+            if thm is not None and thm.proof_body is not None and 0 <= at < len(self._step_plan):
+                first = self._file_line(
+                    thm.proof_body_offset + step_text_start(self._step_plan, at, thm.proof_body))
+                last = self._file_line(thm.proof_body_offset + self._step_plan[at].end)
+                what += f" (line {first})" if last <= first else f" (lines {first}-{last})"
+            cmds = run["cmds"]
+            took = (self._step_seconds.get((run["theorem"], cmds[index - run["first"]]))
+                    if 0 <= index - run["first"] < len(cmds) else None)
+            return {"what": what, "started": started, "eligible": run["eligible"],
+                    "factor": 1.0, "took": took}
+        phase = self._phase
+        if not phase.get("active"):
+            return None
+        kind = phase.get("phase")
+        item = f"{kind} {phase.get('item') or ''}".rstrip()
+        if phase.get("start_line"):
+            item += f" (lines {phase['start_line']}-{phase['end_line']})"
+        return {"what": item + (", edited this session" if phase.get("edited") else ""),
+                "started": phase["started"],
+                "eligible": bool(phase.get("edited")) and kind in self._CAPTURED_PHASES,
+                "factor": self.TRANSLATION_FACTOR if kind == "top-level SML/translation" else 1.0,
+                "took": phase.get("took")}
+
+    def completed_steps(self, top: int = 3) -> str:
+        """The costliest steps the send now running has completed, from
+        their step marks: "step k Nms, ..." ('' when none)."""
+        run = self._steps_running
+        if run is None or run["batch"] is None:
+            return ""
+        marks = [(k, t) for b, k, t in getattr(self.session, "step_marks", None) or []
+                 if b == run["batch"]]
+        done = sorted(((k, marks[n + 1][1] - t) for n, (k, t) in enumerate(marks[:-1])),
+                      key=lambda pair: -pair[1])
+        return ", ".join(f"step {k + run['numbered_from']} {secs * 1000:.0f}ms"
+                         for k, secs in done[:top])
+
+    # Top-level SML (translations above all) legitimately runs long: an edited
+    # span counts as possibly looping only after this many times the threshold.
+    TRANSLATION_FACTOR = 5.0
+
+    async def _send_step_batch(self, cmds: list[str], first: int = 0) -> bool:
         """Send a batch of step commands. Returns True on success."""
-        text = "".join(cmds)
-        if not text.strip():
+        if not "".join(cmds).strip():
             return True
-        result = await self.session.send(text, timeout=self._batch_timeout_for(len(cmds)))
+        result = await self._send_steps(cmds, first, self._batch_timeout_for(len(cmds)))
         return not _is_hol_error(result)
 
     async def _navigate_steps(self, from_idx: int, to_idx: int) -> bool:
@@ -2917,7 +3077,7 @@ class FileProofCursor:
             return not _is_hol_error(result)
         # Forward: execute delta commands
         cmds = [step.cmd for step in self._step_plan[from_idx:to_idx]]
-        return await self._send_step_batch(cmds)
+        return await self._send_step_batch(cmds, from_idx)
 
     async def _try_reuse_state(
         self, tactic_idx: int
@@ -2975,7 +3135,7 @@ class FileProofCursor:
         new_cmds = [step.cmd for step in self._step_plan[first_diff:tactic_idx]]
         if not new_cmds:
             return True
-        return await self._send_step_batch(new_cmds)
+        return await self._send_step_batch(new_cmds, first_diff)
 
     async def _replay_steps_with_fallback(
         self, thm_name: str, cmds: list[str], batch_timeout: int
@@ -2986,11 +3146,10 @@ class FileProofCursor:
         """
         if not cmds:
             return 0, None
-        batch_cmds = "".join(cmds)
-        if not batch_cmds.strip():
+        if not "".join(cmds).strip():
             return 0, None
 
-        result = await self.session.send(batch_cmds, timeout=batch_timeout)
+        result = await self._send_steps(cmds, 0, batch_timeout, thm_name)
         if not _is_hol_error(result):
             return len(cmds), None
         if _is_interrupt_reply(result):
@@ -3014,7 +3173,7 @@ class FileProofCursor:
         self._step_costs = []
         for idx, cmd in enumerate(cmds):
             t_step = time.perf_counter()
-            step_result = await self.session.send(cmd, timeout=step_timeout)
+            step_result = await self._send_one_step(cmd, idx, step_timeout, thm_name)
             elapsed = time.perf_counter() - t_step
             if _is_hol_error(step_result):
                 if step_result.startswith("TIMEOUT"):
@@ -3476,7 +3635,8 @@ class FileProofCursor:
                     # Not the single-goal case: put the entry state back.
                     await self._replay_to_boundary(thm, k, target.total_tactics)
                     return None
-            result = await self.session.send(sub[j].cmd, timeout=step_timeout)
+            result = await self._send_running(sub[j].cmd, step_timeout, thm.name,
+                                              k, [sub[j].cmd], None)
             if _is_hol_error(result):
                 line = self._file_line(base + step_text_start(sub, j, text))
                 info["sub_idx"] = j
@@ -3775,7 +3935,8 @@ class FileProofCursor:
     # Proof Timing
     # =========================================================================
 
-    async def execute_proof_traced(self, theorem_name: str) -> list[TraceEntry]:
+    async def execute_proof_traced(self, theorem_name: str,
+                                   target: bool = True) -> list[TraceEntry]:
         """Execute a proof and return timing trace for each tactic.
 
         Runs in clean state (deps-only checkpoint) to match holmake behavior.
@@ -3783,6 +3944,9 @@ class FileProofCursor:
 
         Args:
             theorem_name: Name of theorem to trace
+            target: It is the theorem the caller asked about, so its steps
+                count for `running_item` (False: an ancestor replayed to
+                diagnose another, whose steps never do)
 
         Returns:
             List of TraceEntry objects for each tactic
@@ -3859,15 +4023,14 @@ class FileProofCursor:
         if is_resume:
             # Resume: let SML re-extract the live goal term from the suspension DB
             # to avoid a lossy term_to_string/Parse.Term round-trip.
-            result = await self.session.send(
-                f'verify_resume_json "{escape_sml_string(thm.suspension_name or "")}" "{escape_sml_string(thm.label_name or "")}" "{theorem_name}" {tactics_sml} false {tactic_timeout:.1f};',
-                timeout=max(30, python_timeout)
-            )
+            command = f'verify_resume_json "{escape_sml_string(thm.suspension_name or "")}" "{escape_sml_string(thm.label_name or "")}" "{theorem_name}" {tactics_sml} false {tactic_timeout:.1f};'
         else:
-            result = await self.session.send(
-                f'verify_theorem_json "{escape_sml_string(goal)}" "{theorem_name}" {tactics_sml} false {tactic_timeout:.1f};',
-                timeout=max(30, python_timeout)
-            )
+            command = f'verify_theorem_json "{escape_sml_string(goal)}" "{theorem_name}" {tactics_sml} false {tactic_timeout:.1f};'
+        # verify_core marks its steps as batch 0.
+        result = await self._send_running(
+            command, max(30, python_timeout), theorem_name, 0, tactics, 0, numbered_from=1,
+            plan_indices=[i for i, step in enumerate(self._step_plan) if step.cmd.strip()],
+            eligible=target)
 
         # Parse response into TraceEntry list
         parsed = _try_find_json_line(result)
@@ -3880,6 +4043,8 @@ class FileProofCursor:
                 end_offset = steps[i].end if i < len(steps) else None
                 goals_before = entry.get('goals_before')
                 goals_after = entry.get('goals_after')
+                if not entry.get('err') and cmd:
+                    self._step_seconds[(theorem_name, cmd)] = entry.get('real_ms', 0) / 1000.0
                 trace.append(TraceEntry(
                     cmd=cmd,
                     real_ms=entry.get('real_ms', 0),
@@ -3924,7 +4089,8 @@ class FileProofCursor:
         block = (f"{thm.kind} {thm.name}{attrs}:\n{thm.goal}\nProof\n"
                  f"  ACCEPT_TAC (valOf (!hol4mcp_checked_thm))\nQED")
         result = await self._send_phase(block, PER_THEOREM_TIMEOUT, "preceding theorem",
-                                        thm.name, thm.start_line, thm.proof_end_line - 1)
+                                        thm.name, thm.start_line, thm.proof_end_line - 1,
+                                        edited=False)
         if f"val {thm.name}" not in result or _is_hol_error(result):
             await self.session.drain_stale()
             await self._rewind_to_start_point(thm)
@@ -4269,7 +4435,7 @@ class FileProofCursor:
         # No ancestor known broken — replay each in file order to find the
         # first failure (bounded to this suspension's chain).
         for t in ancestors:
-            trace = await self.execute_proof_traced(t.name)
+            trace = await self.execute_proof_traced(t.name, target=False)
             if not trace and t.kind == "Resume":
                 out.append(
                     f"first broken ancestor: Resume {t.name} (line "

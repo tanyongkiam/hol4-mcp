@@ -55,7 +55,8 @@ def _budget_doc(function):
     """Fill the `{NAME}` budget placeholders of a tool docstring."""
     doc = function.__doc__
     for name in ("STATE_AT_TIMEOUT", "HOLMAKE_TIMEOUT", "MAX_HOLMAKE_TIMEOUT",
-                 "DETACHED_DISCOVERY_TIMEOUT", "MAX_BUILD_WAIT"):
+                 "DETACHED_DISCOVERY_TIMEOUT", "MAX_BUILD_WAIT", "SUSPECT_AFTER",
+                 "ORPHAN_AFTER"):
         doc = doc.replace("{" + name + "}", f"{getattr(budgets, name):g}")
     function.__doc__ = doc
     return function
@@ -66,8 +67,10 @@ class _SessionOperation:
         self.lock = asyncio.Lock()
         self.owner = None
         self.tool = None    # the holder's tool name
-        # Why a control tool cancelled the holder: "interrupt", "stop" or
-        # "restart"; None for no cancel or a client's own.
+        # Why the holder was cancelled: "interrupt", "stop" or "restart" (a
+        # control tool), or for a job (_Job) "superseded" (a call after an
+        # edit), "orphaned" (no call claimed it) or "wait" (its wait= ran
+        # out); None for no cancel or a client's own.
         self.intent = None
         # The holder is in its shielded recovery: another cancel would be
         # thrown into it, so a control tool only waits.
@@ -87,6 +90,13 @@ class _Interrupted(Exception):
 def _cancelled_call_text(tool: str, state: str, intent: str) -> str:
     """What a call cancelled by hol_interrupt / hol_stop / hol_restart returns."""
     rerun = "This is not a HOL verdict: re-run the call once the cause is fixed."
+    if intent == "superseded":
+        return (f"SUPERSEDED: the file changed while this {tool} call's job ran, "
+                f"and a later call on the session stopped it to run against the "
+                f"new text. This is not a HOL verdict.")
+    if intent == "orphaned":
+        return (f"INTERRUPTED: no call waited for this {tool} job after its STILL "
+                f"RUNNING, so it was stopped. This is not a HOL verdict.")
     if intent in ("stop", "restart"):
         return (f"STOPPED: hol_{intent} ended the session under this {tool} call; "
                 f"the next call restarts HOL and reloads the prefix. {rerun}")
@@ -130,7 +140,7 @@ async def _preempt(key, intent: str, wait: float, holder=None):
     if operation.intent is None:
         operation.intent = intent
         owner.cancel()
-    elif operation.intent is not None and intent != "interrupt":
+    elif intent in ("stop", "restart"):
         operation.intent = intent
     await asyncio.wait({owner}, timeout=wait)
     return tool
@@ -180,16 +190,20 @@ async def _session_operation(key, tool=None):
             operation.recovering = False
 
 
+_SOFT_INTENTS = ("interrupt", "superseded", "orphaned", "wait")
+
+
 async def _recover_cancelled_operation(key, intent=None) -> str:
     """Bring HOL back after a guarded call was cancelled; "recovered",
     "busy", "stopped", or "gone" when no HOL was running to bring back.
 
-    "interrupt" (hol_interrupt) never kills: HOL that ignores SIGINT is left
-    running and marked busy. "stop"/"restart" end the session. A client's
-    own cancel (None) stops the session when HOL does not answer in 30s,
-    since no caller is left to be told it is busy."""
+    "interrupt" (hol_interrupt) and a job's intents never kill: HOL that
+    ignores SIGINT is left running and marked busy. "stop"/"restart" end the
+    session. A client's own cancel (None) stops the session when HOL does
+    not answer in 30s, since no caller is left to be told it is busy."""
+    soft = intent in _SOFT_INTENTS
     entry = _sessions.get(key)
-    if entry is None or (intent == "interrupt" and not entry.session.is_running):
+    if entry is None or (soft and not entry.session.is_running):
         # No session (it was being started or replaced) or no process:
         # nothing to bring back, and nothing at a prompt either.
         return "gone"
@@ -199,7 +213,7 @@ async def _recover_cancelled_operation(key, intent=None) -> str:
             await entry.session.stop()
         except Exception:
             pass
-    elif intent == "interrupt":
+    elif soft:
         try:
             recovered = await entry.session.interrupt_and_realign()
         except Exception:
@@ -226,12 +240,15 @@ async def _recover_cancelled_operation(key, intent=None) -> str:
     return state
 
 
-def _serialized_session(parameter="session"):
+def _serialized_session(parameter="session", claims=True):
     """Serialize a complete request, including init/restart and presentation.
 
     Session names survive cursor/process replacement. Interrupt and stop are
     deliberately outside this guard so they can abort a running operation.
     None selects the shared startup guard for the single-session policy.
+    With `claims`, a call first settles with the session's job
+    (_claim_session): it replaces a detached one whose file changed, and is
+    refused while one runs on unchanged text.
     """
     def decorate(function):
         signature = inspect.signature(function)
@@ -242,6 +259,11 @@ def _serialized_session(parameter="session"):
             if parameter is not None:
                 arguments = signature.bind(*args, **kwargs).arguments
                 key = arguments.get(parameter, signature.parameters[parameter].default)
+            operation = _session_operations.get(key)
+            if claims and (operation is None or operation.owner is not asyncio.current_task()):
+                verdict, refusal = await _claim_session(key, function.__name__, None, None)
+                if verdict == "refuse":
+                    return refusal
             try:
                 async with _session_operation(key, function.__name__):
                     return await function(*args, **kwargs)
@@ -258,30 +280,348 @@ def _serialized_session(parameter="session"):
     return decorate
 
 
-def _flag_file_saved_during(function):
-    """Append a notice when the session's file no longer holds the text the
-    call worked on: it was saved while the call ran, so the goals and
-    verdicts in the reply are about the earlier text."""
+def _text_hash(path) -> str | None:
+    """The hash a cursor gives `path`'s text (None when it cannot be read)."""
+    if path is None:
+        return None
+    try:
+        return hashlib.sha256(Path(path).read_text(encoding="utf-8").encode()).hexdigest()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _with_saved_file_notice(result, path, read_hash):
+    """`result`, plus a notice when `path` no longer holds the text (hashed
+    `read_hash`) the call worked on: it was saved since, so the goals and
+    verdicts are about the earlier text."""
+    if not isinstance(result, str) or path is None or not read_hash:
+        return result
+    current = _text_hash(path)
+    if current is None or current == read_hash:
+        return result
+    return (result + f"\n[{Path(path).name} changed while this call ran: the "
+            f"goals and verdicts above are for the text it read; the next call "
+            f"reads the saved text]")
+
+
+# A navigation or check runs as a job: a task of its own that holds the
+# session guard, which the call awaits. When the job's current step has run
+# past the call's threshold, the call returns STILL RUNNING and the job keeps
+# running, detached; the next call on the session waits for it (wait=, same
+# arguments), replaces it (the file's text changed) or is refused.
+_JOB_POLL = 1.0    # seconds between an awaiting call's looks at its job
+
+
+@dataclass(eq=False)
+class _Job:
+    key: str
+    tool: str
+    request: tuple            # the call's arguments, bar wait= and suspect_after=
+    call: str                 # the call, as a reply asks for it again
+    file: Path | None         # the script it works on, and that text's hash
+    file_hash: str | None
+    task: asyncio.Task | None = None
+    awaiting: asyncio.Task | None = None    # the call waiting for it
+    detached_at: float | None = None        # monotonic time of its STILL RUNNING
+    running: str | None = None              # what it ran then
+    reaper: asyncio.Task | None = None
+
+
+# By session name: its job that is running, or that ended detached with a
+# result for the call that waits for it.
+_jobs: dict = {}
+
+
+def _forget_kept_result(name) -> None:
+    """Drop the result a job kept for session `name`: the session is gone."""
+    job = _jobs.get(name)
+    if job is not None and job.task.done():
+        del _jobs[name]
+
+
+def _job_request(tool: str, arguments: dict) -> tuple:
+    """What makes two calls on a session the same request: the tool and
+    every argument but the waiting ones and those that only start a session
+    (file=, which _claim_session compares with the job's own file, and
+    workdir=)."""
+    return (tool, tuple((name, repr(value)) for name, value in arguments.items()
+                        if name not in ("wait", "suspect_after", "file", "workdir")))
+
+
+def _job_call(tool: str, arguments: dict, signature) -> str:
+    """The call with the arguments that differ from their defaults."""
+    shown = ", ".join(
+        f"{name}={value!r}" for name, value in arguments.items()
+        if name not in ("wait", "suspect_after")
+        and value != signature.parameters[name].default)
+    return f"{tool}({shown})"
+
+
+def _running_item(key) -> dict | None:
+    entry = _sessions.get(key)
+    cursor = entry.cursor if entry is not None else None
+    running = getattr(cursor, "running_item", None)
+    return running() if running is not None else None
+
+
+def _suspect_item(key, threshold: float) -> dict | None:
+    """The item the session's job is running, when it may report it as
+    possibly looping and it has run past `threshold` seconds (scaled by the
+    item's factor, and at least twice what it took last time)."""
+    item = _running_item(key)
+    if item is None or not item["eligible"]:
+        return None
+    limit = threshold * item["factor"]
+    if item["took"]:
+        limit = max(limit, 2 * item["took"])
+    item["elapsed"] = time.perf_counter() - item["started"]
+    return item if item["elapsed"] > limit else None
+
+
+def _job_file_changed(job: _Job) -> bool:
+    """The text the job works on is no longer the file's."""
+    return job.file is not None and _text_hash(job.file) != job.file_hash
+
+
+def _job_ended(job: _Job, task: asyncio.Task) -> None:
+    if job.reaper is not None:
+        job.reaper.cancel()
+        job.reaper = None
+    retained = (not task.cancelled() and task.exception() is None
+                and task.result()[0] == "result")
+    if job.awaiting is None and not retained and _jobs.get(job.key) is job:
+        # Nothing to hand over: what stopped it was told so.
+        del _jobs[job.key]
+
+
+def _job_text(job: _Job) -> str:
+    """What a job's call returns: its result, or what ended it."""
+    task = job.task
+    if task.cancelled():
+        return (f"INTERRUPTED: this {job.tool} call was cancelled before it finished; "
+                f"the next navigation replays from a clean position. This is not a "
+                f"HOL verdict: re-run the call once the cause is fixed.")
+    outcome = task.result()
+    if outcome[0] == "result":
+        return _with_saved_file_notice(*outcome[1:])
+    _, state, intent = outcome
+    if intent == "wait":
+        running = f" ({job.running})" if job.running else ""
+        return (f"WAIT EXPIRED: this {job.tool} call's wait= ran out while the job was "
+                f"still running{running}; it was interrupted "
+                + ("and HOL is back at its prompt. " if state == "recovered" else
+                   f"({_cancelled_call_text(job.tool, state, 'interrupt')}) ")
+                + "This is not a HOL verdict: a loop there needs a fix; a slow but "
+                f"correct step needs a larger wait= or a smaller replayed unit "
+                f"(`>- suspend`).")
+    return _cancelled_call_text(job.tool, state, intent)
+
+
+def _with_wait(call: str) -> str:
+    """`call` with a wait= argument added."""
+    return call[:-1] + (", " if not call.endswith("()") else "") + "wait=<seconds>)"
+
+
+def _still_running_text(job: _Job, item: dict) -> str:
+    entry = _sessions.get(job.key)
+    completed = getattr(entry.cursor, "completed_steps", None) if entry else None
+    done = completed() if completed is not None else ""
+    done = f"; completed steps by cost: {done}" if done else ""
+    return (f"STILL RUNNING: {item['what']} has run {item['elapsed']:.0f}s{done}. "
+            f"This is not a verdict: the job keeps running on session {job.key!r}. "
+            f"A loop is likely: fix it in the file — the next call stops this job "
+            f"and replays from the edit. Legitimately slow: {_with_wait(job.call)} "
+            f"returns its result without re-running it. hol_interrupt stops it; a "
+            f"job no call waits for is interrupted after {budgets.ORPHAN_AFTER:g}s.")
+
+
+async def _reap_orphan(job: _Job) -> None:
+    """Interrupt `job` when no call has claimed it ORPHAN_AFTER seconds
+    after its STILL RUNNING."""
+    await asyncio.sleep(budgets.ORPHAN_AFTER)
+    job.reaper = None
+    if job.awaiting is None and not job.task.done():
+        await _preempt(job.key, "orphaned", wait=60, holder=job.task)
+
+
+def _detach(job: _Job, item: dict) -> str:
+    job.awaiting = None
+    job.detached_at = time.monotonic()
+    job.running = item["what"]
+    if budgets.ORPHAN_AFTER > 0:
+        job.reaper = asyncio.create_task(_reap_orphan(job))
+    return _still_running_text(job, item)
+
+
+async def _await_job(job: _Job, wait: float | None, suspect_after: float | None) -> str:
+    """Wait for `job` and return its text. A call without wait= returns
+    STILL RUNNING once the job's current step runs past `suspect_after`
+    (None: SUSPECT_AFTER; <= 0: never); with wait=, the job is interrupted
+    when wait seconds pass first. Cancelling the call stops the job."""
+    me = asyncio.current_task()
+    job.awaiting = me
+    if job.reaper is not None:
+        job.reaper.cancel()
+        job.reaper = None
+    threshold = budgets.SUSPECT_AFTER if suspect_after is None else suspect_after
+    soft = wait is None and threshold > 0
+    deadline = time.monotonic() + wait if wait is not None and wait > 0 else None
+    try:
+        while not job.task.done():
+            pause = _JOB_POLL if deadline is None else max(
+                0.0, min(_JOB_POLL, deadline - time.monotonic()))
+            await asyncio.wait({job.task}, timeout=pause)
+            if job.task.done():
+                break
+            if soft:
+                item = _suspect_item(job.key, threshold)
+                if item is not None:
+                    return _detach(job, item)
+            if deadline is not None and time.monotonic() >= deadline:
+                item = _running_item(job.key)
+                job.running = item["what"] if item else None
+                deadline = None
+                operation = _session_operations.get(job.key)
+                if operation is None or operation.owner is not job.task:
+                    job.task.cancel()       # still queued for the guard
+                else:
+                    await _preempt(job.key, "wait", wait=60, holder=job.task)
+    except (Exception, asyncio.CancelledError):
+        # The client cancelled the call: the job is its work, so it stops
+        # too, and recovers before the cancel completes. A job already
+        # recovering, or already cancelled by a control tool, is only waited
+        # for: a second asyncio cancel would land inside its shielded
+        # recovery and abort it.
+        _silenced_heartbeats.add(me)
+        if not job.task.done():
+            operation = _session_operations.get(job.key)
+            owned = operation is not None and operation.owner is job.task
+            if not (owned and (operation.recovering or operation.intent is not None)):
+                job.task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({job.task}, timeout=60)
+        if _jobs.get(job.key) is job:
+            del _jobs[job.key]
+        raise
+    finally:
+        if job.awaiting is me:
+            job.awaiting = None
+    if _jobs.get(job.key) is job:
+        del _jobs[job.key]
+    return _job_text(job)
+
+
+def _refusal_text(job: _Job, tool: str) -> str:
+    since = time.monotonic() - job.detached_at if job.detached_at else 0
+    item = _running_item(job.key)
+    now = (f"; now running {item['what']} for "
+           f"{time.perf_counter() - item['started']:.0f}s" if item else "")
+    return (f"REFUSED: session {job.key!r} is still running the job {job.call} "
+            f"(STILL RUNNING {since:.0f}s ago, at {job.running}{now}), and the "
+            f"file it works on is unchanged, so this {tool} call would stop "
+            f"healthy work. Wait for it with {_with_wait(job.call)}; to replace "
+            f"it, edit the file (the next call stops it); hol_interrupt stops it. "
+            f"Nothing was sent to HOL.")
+
+
+async def _claim_session(key, tool: str, request: tuple | None, wait,
+                         file=None) -> tuple:
+    """Settle a call with the session's job before the call runs:
+    ("run", None) — no job in the way (a detached one whose file changed was
+    replaced); ("attach", job); ("deliver", job) — its retained result;
+    ("refuse", text). `request` and `file` are the call's own (None for a
+    tool that runs no job, or a call naming no file)."""
+    def same(job):
+        return (wait is not None and request == job.request
+                and (file is None or Path(file).resolve() == job.file))
+
+    while True:
+        job = _jobs.get(key)
+        if job is None:
+            return "run", None
+        if job.task.done():
+            del _jobs[key]
+            if same(job) and not _job_file_changed(job):
+                return "deliver", job
+            continue
+        if job.awaiting is not None:
+            # Another call waits for it: queue behind it, as on the guard.
+            await asyncio.wait({job.task}, timeout=_JOB_POLL)
+            continue
+        if _job_file_changed(job):
+            await _preempt(key, "superseded", wait=60, holder=job.task)
+            if not job.task.done():
+                await asyncio.wait({job.task}, timeout=60)
+            if _jobs.get(key) is job:
+                del _jobs[key]
+            continue
+        if same(job):
+            return "attach", job
+        return "refuse", _refusal_text(job, tool)
+
+
+def _session_job(function):
+    """Run a navigation or check as a job (see _Job): what replaces
+    _serialized_session() for hol_state_at, hol_goals and hol_check_proof,
+    whose `wait` and `suspect_after` arguments it reads."""
     signature = inspect.signature(function)
+    tool = function.__name__
 
     @wraps(function)
-    async def flagged(*args, **kwargs):
-        result = await function(*args, **kwargs)
-        arguments = signature.bind(*args, **kwargs).arguments
-        entry = _sessions.get(arguments.get("session", signature.parameters["session"].default))
-        cursor = entry.cursor if entry is not None else None
-        if not isinstance(result, str) or cursor is None or not cursor._content_hash:
-            return result
-        try:
-            current = cursor._compute_hash(cursor.file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError):
-            return result
-        if current == cursor._content_hash:
-            return result
-        return (result + f"\n[{cursor.file.name} changed while this call ran: the "
-                f"goals and verdicts above are for the text it read; the next call "
-                f"reads the saved text]")
-    return flagged
+    async def run(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+        key = arguments["session"]
+        wait, suspect_after = arguments["wait"], arguments["suspect_after"]
+        request = _job_request(tool, arguments)
+        verdict, job = await _claim_session(key, tool, request, wait, arguments.get("file"))
+        if verdict == "refuse":
+            return job
+        if verdict == "deliver":
+            return _job_text(job)
+        if verdict == "attach":
+            return await _await_job(job, wait, None)
+        entry = _sessions.get(key)
+        file = arguments.get("file")
+        path = (Path(file).resolve() if file else
+                entry.cursor.file if entry is not None and entry.cursor else None)
+
+        async def body():
+            try:
+                try:
+                    async with _session_operation(key, tool):
+                        result = await function(*args, **kwargs)
+                except _Interrupted as cancelled:
+                    return "cancelled", cancelled.state, cancelled.intent
+            finally:
+                # A session is idle from the END of its last call: a long
+                # call is activity, not idleness (_prune_idle_sessions).
+                ended = _sessions.get(key)
+                if ended is not None:
+                    ended.last_used = time.time()
+            ended = _sessions.get(key)
+            cursor = ended.cursor if ended is not None else None
+            return ("result", result, cursor.file if cursor else None,
+                    cursor._content_hash if cursor else None)
+
+        job = _Job(key=key, tool=tool, request=request,
+                   call=_job_call(tool, arguments, signature),
+                   file=path, file_hash=_text_hash(path))
+        job.task = asyncio.create_task(body())
+        # The call awaiting the job reports its progress; a tool the job
+        # calls (auto-init's hol_start) sends none of its own.
+        _beating_tasks.add(job.task)
+        job.task.add_done_callback(lambda task, job=job: _job_ended(job, task))
+        _jobs[key] = job
+        if wait is None:
+            return await _await_job(job, None, suspect_after)
+        # wait= was sized for a job that is gone: run as a call without it.
+        text = await _await_job(job, None, suspect_after)
+        return (f"{text}\n[wait=: no job of this call was running or kept on session "
+                f"{key!r} (it ended, was replaced or was interrupted), so this call ran "
+                f"afresh, as one without wait=]")
+    return run
 
 
 # Calls cancelled under a session guard. Their recovery runs shielded after
@@ -373,10 +713,18 @@ def _session_activity(parameter="session"):
     def describe(arguments, task):
         key = arguments.get(parameter)
         operation = _session_operations.get(key)
-        if operation is not None and operation.owner not in (None, task):
+        job = _jobs.get(key)
+        own_job = job is not None and job.awaiting is task
+        if (operation is not None and operation.owner not in (None, task)
+                and not (own_job and operation.owner is job.task)):
             return (f"waiting for session {key!r}, held by "
                     f"{operation.tool or 'another call'}")
         entry = _sessions.get(key)
+        if entry is not None and getattr(entry.cursor, "_steps_running", None):
+            item = _running_item(key)
+            if item is not None:
+                return (f"running {item['what']}, "
+                        f"{time.perf_counter() - item['started']:.0f}s into it.")
         phase = getattr(entry.cursor, "_phase", None) if entry is not None else None
         if phase and phase.get("active"):
             return (f"{_phase_description(phase)} "
@@ -1217,6 +1565,7 @@ def _session_env(env) -> dict[str, str] | str:
 def _drop_dead_session(name: str) -> None:
     """Forget a session whose HOL process is gone; the next start says so."""
     _sessions.pop(name, None)
+    _forget_kept_result(name)
     _session_ended[name] = "ended because its HOL process died"
 
 
@@ -1325,6 +1674,7 @@ async def _prune_idle_sessions():
         if idle <= _SESSION_IDLE_TIMEOUT:
             continue
         _sessions.pop(name, None)
+        _forget_kept_result(name)
         _session_ended[name] = f"was stopped after {idle / 60:.0f} min idle"
         if entry.cursor:
             _gc_cursor_checkpoints(entry.cursor)
@@ -1338,7 +1688,7 @@ _gc_last_time = 0.0
 _gc_tasks: set[asyncio.Task] = set()
 
 
-@_serialized_session("session_name")
+@_serialized_session("session_name", claims=False)
 async def _do_gc(session_name: str):
     """Actually run PolyML.fullGC(). Runs as background task."""
     entry = _sessions.get(session_name)
@@ -1517,7 +1867,9 @@ async def hol_start(workdir: str, name: str = "default", env: dict = None,
 
 @mcp.tool()
 async def hol_sessions() -> str:
-    """List all active HOL sessions with their workdir, age, status, cursor."""
+    """List all active HOL sessions with their workdir, age, status, cursor,
+    the step or prefix item a call is running, and a job left running by
+    STILL RUNNING (or the result it left for the same call with wait=)."""
     await _prune_idle_sessions()
     if not _sessions:
         return "No active sessions."
@@ -1545,6 +1897,20 @@ async def hol_sessions() -> str:
         cursor_str = getattr(entry.cursor, "_active_theorem", None) or "(none)"
 
         lines.append(f"{name:<12} {workdir_str:<42} {age:<7} {idle_str:<7} {status:<8} {cursor_str}")
+        job = _jobs.get(name)
+        if job is not None:
+            if job.task.done():
+                lines.append(f"  Job {job.call} ended after its STILL RUNNING; "
+                             f"{_with_wait(job.call)} returns its result.")
+            elif job.awaiting is None and job.detached_at is not None:
+                lines.append(f"  Job {job.call}: detached after STILL RUNNING "
+                             f"{time.monotonic() - job.detached_at:.0f}s ago; "
+                             f"{_with_wait(job.call)} waits for it.")
+        if getattr(entry.cursor, "_steps_running", None):
+            item = _running_item(name)
+            if item is not None:
+                lines.append(f"  Running {item['what']}. Elapsed "
+                             f"{time.perf_counter() - item['started']:.1f}s.")
         phase = getattr(entry.cursor, "_phase", None)
         if phase and phase.get("active"):
             elapsed = time.perf_counter() - phase["started"]
@@ -1911,7 +2277,7 @@ async def hol_search(
 
 @mcp.tool()
 @_heartbeat(_session_activity())
-@_serialized_session()
+@_session_job
 @_budget_doc
 async def hol_goals(
     n: int = None,
@@ -1924,6 +2290,8 @@ async def hol_goals(
     session: str = "default",
     skip_prefix: bool = False,
     timeout: float = None,
+    wait: float = None,
+    suspect_after: float = None,
 ) -> str:
     """Goal count and structured goal slices, without a full top_goals() dump.
 
@@ -1953,6 +2321,10 @@ async def hol_goals(
               set by HOL4_MCP_STATE_AT_TIMEOUT). On expiry HOL is interrupted
               and a TIMEOUT is returned
               instead of hanging. See hol_state_at. (default: None)
+        suspect_after: With line, when to return STILL RUNNING (default
+              {SUSPECT_AFTER}s); see hol_state_at.
+        wait: Wait for this same call's job after a STILL RUNNING; see
+              hol_state_at.
 
     Returns: Goal count + headlines, one goal, or one assumption.
     """
@@ -2075,7 +2447,8 @@ async def hol_interrupt(session: str = "default") -> str:
     while the call waited (its reply was most likely lost). Never kills: HOL that
     ignores SIGINT is left running, marked busy, and nothing more is sent to
     it; hol_stop ends the session (the next call restarts HOL and reloads
-    the prefix).
+    the prefix). Also stops the job a call left running when it returned
+    STILL RUNNING.
 
     Args:
         session: Session name (default: "default")
@@ -2112,19 +2485,23 @@ async def hol_interrupt(session: str = "default") -> str:
         return f"Session '{session}': {still_busy}"
 
     computing = await s.is_computing()
+    job = _jobs.get(session)
+    detached = job is not None and job.task is holder and job.awaiting is None
     tool = await _preempt(session, "interrupt", wait=60, holder=holder)
     if tool is None:
         return f"Session '{session}': the running call finished before the interrupt."
+    tool = f"detached {tool} job" if detached else f"{tool} call"
     if not holder.done():
-        return (f"Sent the interrupt to the {tool} call on session '{session}', "
+        return (f"Sent the interrupt to the {tool} on session '{session}', "
                 f"but it has not returned within 60s. hol_stop ends the session.")
     if s.busy:
-        return f"Cancelled the {tool} call on session '{session}', but {still_busy}"
+        return f"Cancelled the {tool} on session '{session}', but {still_busy}"
     idle = (" HOL used no CPU while that call waited: its reply had most likely "
             "been lost, unless the command was sleeping or blocked."
             if computing is False else "")
-    return (f"Interrupted the {tool} call on session '{session}'; it returns "
-            f"\"INTERRUPTED: ...\".{idle}")
+    returns = ("; it had returned STILL RUNNING, and no call waits for it"
+               if detached else "; it returns \"INTERRUPTED: ...\"")
+    return f"Interrupted the {tool} on session '{session}'{returns}.{idle}"
 
 
 @mcp.tool()
@@ -2132,7 +2509,7 @@ async def hol_stop(session: str = "default") -> str:
     """Terminate HOL session.
 
     Works while a call is running on it: that call is cancelled and returns
-    "STOPPED: ...". Kills HOL (SIGTERM, then SIGKILL) without waiting for a
+    "STOPPED: ...", and a job left running by STILL RUNNING ends. Kills HOL (SIGTERM, then SIGKILL) without waiting for a
     command to stop, so it also ends one that ignores hol_interrupt. The next
     call on the session restarts HOL, with the session's env (hol_setenv),
     and reloads the prefix: from the script's last saved state when nothing
@@ -2144,6 +2521,8 @@ async def hol_stop(session: str = "default") -> str:
     Returns: Confirmation message
     """
     entry = _sessions.get(session)
+    job = _jobs.get(session)
+    detached = job is not None and job.awaiting is None and not job.task.done()
     tool = await _preempt(session, "stop", wait=15)
     # While the cancelled call unwound, a queued call may have replaced the
     # entry: stop the session as it is now, and remove only that entry.
@@ -2160,7 +2539,10 @@ async def hol_stop(session: str = "default") -> str:
     if _sessions.get(session) is current:
         del _sessions[session]
         _session_ended[session] = "was stopped by hol_stop"
-    ended = f" The {tool} call running on it returns STOPPED." if tool else ""
+    _forget_kept_result(session)
+    ended = ("" if not tool else
+             f" The detached {tool} job running on it was stopped." if detached else
+             f" The {tool} call running on it returns STOPPED.")
     return f"Session '{session}' stopped.{ended}"
 
 
@@ -3195,8 +3577,7 @@ async def _init_file_cursor(
 
 @mcp.tool()
 @_heartbeat(_session_activity())
-@_serialized_session()
-@_flag_file_saved_during
+@_session_job
 @_budget_doc
 async def hol_state_at(
     line: int,
@@ -3211,6 +3592,8 @@ async def hol_state_at(
     context_after: int = 0,
     skip_prefix: bool = False,
     timeout: float = None,
+    wait: float = None,
+    suspect_after: float = None,
 ) -> str:
     """Get proof state at a file position.
 
@@ -3259,6 +3642,21 @@ async def hol_state_at(
                       interrupted (recoverable) and a
                       TIMEOUT is returned instead of hanging. Raise it only for a
                       genuinely huge prefix replay; <= 0 disables the bound.
+        suspect_after: Seconds the step being run may take before this call
+                      returns STILL RUNNING (the job keeps running). None uses
+                      {SUSPECT_AFTER}s (HOL4_MCP_SUSPECT_AFTER); 0 never. Counts
+                      only the target theorem's steps and prefix items edited
+                      since the session first read the file, never startup or
+                      dependency loads; one that ran to its end in T before
+                      counts from 2T.
+        wait: After a STILL RUNNING, the same call (same arguments) with wait=
+                      waits for that job and returns its result without
+                      re-running it, never STILL RUNNING again: at most wait
+                      seconds, then the job is interrupted and the reply names
+                      the step it was on; <= 0 waits up to the job's own
+                      budget. With no such job (it ended, was replaced or
+                      was interrupted), runs as a call without wait= and
+                      says so.
 
     When a proof is broken, the failing step's text is always shown.
     With context_before/context_after > 0, a "=== Steps around failure ===" section
@@ -3272,6 +3670,13 @@ async def hol_state_at(
     The failing step is marked with "<-- FAILED" in the steps section.
 
     Diagnostic lines to read, not ignore:
+      - "STILL RUNNING: <step> has run Ns ..." — NOT a verdict: that step
+        ran past suspect_after and the job keeps running. A loop is likely:
+        fix the file, and the next call stops the job and replays from the
+        edit. Legitimately slow: repeat the call with wait=<seconds>. Any
+        other call on the session is REFUSED while the file is unchanged;
+        hol_interrupt stops the job, and a job no call waits for is stopped
+        after {ORPHAN_AFTER}s (HOL4_MCP_ORPHAN_AFTER).
       - "[context admission history (not a dependency list): ...]" — recorded
         load failures/admissions, not an inferred dependency closure. Actual
         oracle use is reported separately by hol_check_proof. Verify at-risk
@@ -3691,8 +4096,8 @@ async def hol_state_at(
 
 @mcp.tool()
 @_heartbeat(_session_activity())
-@_serialized_session()
-@_flag_file_saved_during
+@_session_job
+@_budget_doc
 async def hol_check_proof(
     theorem: str,
     file: str = None,
@@ -3700,6 +4105,8 @@ async def hol_check_proof(
     trace: bool = True,
     session: str = "default",
     fresh: bool = False,
+    wait: float = None,
+    suspect_after: float = None,
 ) -> str:
     """Confirm a theorem's proof completes. END-OF-THEOREM ONLY.
 
@@ -3723,6 +4130,10 @@ async def hol_check_proof(
             discarding all cached bindings, checkpoints and verdicts. Use after
             a transient admitted load once the file proof is ready. Defaults
             to False, preserving incremental replay and cached checks.
+        suspect_after: Seconds one tactic may run before this call returns
+            STILL RUNNING (default {SUSPECT_AFTER}s; 0 never); see hol_state_at.
+        wait: After a STILL RUNNING, the same call with wait= returns the
+            check's verdict without re-running it; see hol_state_at.
 
     Returns: Whether proof completes, failure location, brief goal summary.
              With trace=True, also includes per-step timing and goal counts.

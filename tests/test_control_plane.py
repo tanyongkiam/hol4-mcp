@@ -138,7 +138,8 @@ async def test_fallback_does_not_rerun_an_interrupted_replay(tmp_path):
     cursor = FileProofCursor(script, hol)
     replayed, error = await cursor._replay_steps_with_fallback(
         "main", ["e (conj_tac);\n", "e (simp[]);\n"], batch_timeout=10)
-    assert hol.sent == ["e (conj_tac);\ne (simp[]);\n"], hol.sent
+    assert len(hol.sent) == 1, hol.sent
+    assert "e (conj_tac);\n" in hol.sent[0] and "e (simp[]);\n" in hol.sent[0], hol.sent
     assert replayed == 0 and "interrupted" in error.lower(), error
 
 

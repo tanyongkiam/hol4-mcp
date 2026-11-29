@@ -150,7 +150,8 @@ class SendRecorder:
         """
         found = []
         for cmd, output in self.sends:
-            if replay_only and not (cmd.startswith("ef(") or cmd.startswith("gf ")):
+            if replay_only and not cmd.startswith(
+                    ("ef(", "gf ", "val _ = hol4mcp_step_mark")):
                 continue
             for line in output.splitlines():
                 stripped = line.strip()

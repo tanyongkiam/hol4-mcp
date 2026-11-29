@@ -40,7 +40,7 @@ naming the variable.
 | `HOL4_MCP_TACTIC_TIMEOUT` | 60 | one tactic during replay (alias `HOL_TACTIC_TIMEOUT`; `--tactic-timeout` overrides) |
 | `HOL4_MCP_STATE_AT_TIMEOUT` | 300 | one `hol_state_at`/`hol_goals` navigation (alias `HOL_STATE_AT_TIMEOUT`; `--state-at-timeout` overrides) |
 | `HOL4_MCP_MAX_STATE_AT_TIMEOUT` | 3600 | the largest per-call `timeout=` accepted |
-| `HOL4_MCP_THEOREM_TIMEOUT` | 1200 | one earlier theorem's whole proof while loading the prefix |
+| `HOL4_MCP_THEOREM_TIMEOUT` | 1200 | one earlier theorem's whole proof while loading the prefix, and each theorem of a `local` block |
 | `HOL4_MCP_PREFIX_LOAD_TIMEOUT` | 3000 | loading the current file up to the target |
 | `HOL4_MCP_DEP_LOAD_TIMEOUT` | 300 | one dependency `load` at session init |
 | `HOL4_MCP_HOLMAKE_TIMEOUT` | 600 | a synchronous `holmake`, when `timeout=` is not given |
@@ -48,6 +48,16 @@ naming the variable.
 | `HOL4_MCP_DETACHED_DISCOVERY_TIMEOUT` | 1800 | dependency discovery before a detached build starts |
 | `HOL4_MCP_MAX_BUILD_WAIT` | 86400 | the cap applied to `hol_build_status`'s `wait=` |
 | `HOL4_MCP_PROGRESS_INTERVAL` | 20 | seconds between the progress notifications a long call sends (0: none) |
+| `HOL4_MCP_SUSPECT_AFTER` | 60 | how long one step may run before a navigation or check returns `STILL RUNNING` and leaves it running (0: never; per call `suspect_after=`) |
+| `HOL4_MCP_ORPHAN_AFTER` | 300 | how long a job left running by `STILL RUNNING` waits for a call to claim it before it is interrupted |
+
+A navigation or check runs as the session's job. When the step it is on (a
+step of the target theorem, or a prefix item edited since the session first
+read the file; never startup or a dependency load) has run `SUSPECT_AFTER`
+seconds, and at least twice what it took last time, the call returns `STILL RUNNING`
+naming it, and the job keeps running. The same call with `wait=<seconds>`
+returns the job's result; a call after the file was edited replaces the job;
+any other call is refused until the job ends.
 
 ## Installation
 

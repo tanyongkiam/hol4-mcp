@@ -46,7 +46,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hook_payload import output_text  # noqa: E402
+from hook_payload import is_non_verdict, output_text  # noqa: E402
 
 FAILURE_PATTERNS = [
     re.compile(r"TIMEOUT after \d+(\.\d+)?s"),
@@ -311,6 +311,9 @@ def main():
     if tool not in TOOLS:
         return 0
     text = output_text(payload)
+    if is_non_verdict(text):
+        # Neither a failure nor a pass: the count of failures stands.
+        return 0
     path = state_file(payload)
     state = load_state(path)
     theorem = theorem_of(payload, text)

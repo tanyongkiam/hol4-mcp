@@ -790,6 +790,13 @@ fun timed_step_json cmd =
    was stored, so the cursor can bind it with the file's own header. *)
 val hol4mcp_checked_thm : thm option ref = ref NONE;
 
+(* Says, while a replay or check runs, which step it has reached: printed and
+   flushed before step k of batch `batch` runs. *)
+fun hol4mcp_step_mark (batch, k) =
+  (TextIO.output (TextIO.stdOut,
+                  "HOL4MCP_STEP " ^ Int.toString batch ^ " " ^ Int.toString k ^ "\n");
+   TextIO.flushOut TextIO.stdOut);
+
 (* Core verification - goal must already be set on proof manager.
    Runs tactics with per-tactic timing, optionally stores theorem.
    Checks oracle tags on stored theorems for cheat detection. *)
@@ -830,14 +837,15 @@ fun verify_core name tactics store timeout_sec =
                ",\"goals_after\":" ^ Int.toString goals_now ^ "}"), false)
         end
 
-    fun run_all [] acc = rev acc
-      | run_all (cmd::rest) acc =
-          case run_one cmd of
-            (SOME entry, true) => run_all rest (entry::acc)
-          | (SOME entry, false) => rev (entry::acc)
-          | (NONE, _) => rev acc
+    fun run_all _ [] acc = rev acc
+      | run_all k (cmd::rest) acc =
+          (hol4mcp_step_mark (0, k);
+           case run_one cmd of
+             (SOME entry, true) => run_all (k + 1) rest (entry::acc)
+           | (SOME entry, false) => rev (entry::acc)
+           | (NONE, _) => rev acc)
 
-    val trace_entries = run_all tactics []
+    val trace_entries = run_all 0 tactics []
     val goals_remaining = length (top_goals()) handle _ => 0
     val proof_ok = goals_remaining = 0
 

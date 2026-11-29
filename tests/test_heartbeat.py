@@ -185,6 +185,29 @@ async def test_a_tool_called_by_another_reports_through_its_caller(monkeypatch):
     assert all(m.startswith("outer: ") for _, _, m in context.sent), context.sent
 
 
+async def test_a_tool_a_job_calls_reports_through_the_awaiting_call(monkeypatch):
+    """A navigation runs as a job, a task of its own: auto-init's hol_start
+    inside it still reports through the call that awaits the job."""
+    context = _fake_request(monkeypatch)
+
+    @srv._heartbeat()
+    async def inner(session: str = "default"):
+        await asyncio.sleep(0.3)
+
+    @srv._heartbeat(srv._session_activity())
+    @srv._session_job
+    async def outer(session: str = "heartbeat_job", wait: float = None,
+                    suspect_after: float = None):
+        await inner()
+        await asyncio.sleep(0.1)
+        return "done"
+
+    assert await outer() == "done"
+    progress = [p for _, p, _ in context.sent]
+    assert progress == sorted(progress) and len(set(progress)) == len(progress), context.sent
+    assert context.sent and all(m.startswith("outer: ") for _, _, m in context.sent), context.sent
+
+
 async def test_a_momentary_internal_cancel_count_does_not_stop_it(monkeypatch):
     """A call's own timeouts raise its task's cancel count while it runs."""
     context = _fake_request(monkeypatch)

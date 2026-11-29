@@ -36,7 +36,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proof_sweep  # noqa: E402
-from hook_payload import output_text  # noqa: E402
+from hook_payload import is_non_verdict, output_text  # noqa: E402
 
 STATE = os.path.expanduser("~/.claude/hook-state")
 MAX_SHOWN = 8
@@ -168,6 +168,8 @@ def main():
     tool_input = payload.get("tool_input", {})
     path = cached_file(payload.get("session_id"), tool_input)
     text = output_text(payload)
+    if is_non_verdict(text):
+        return 0
     try:
         record_validation(payload.get("session_id"), path, successful_theorem(text))
         if tool.endswith("hol_check_proof"):

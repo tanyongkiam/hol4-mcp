@@ -71,5 +71,15 @@ MAX_BUILD_WAIT = int(env_seconds("HOL4_MCP_MAX_BUILD_WAIT", 86400))
 # stdio call that sends nothing for 30 minutes).
 PROGRESS_INTERVAL = env_seconds("HOL4_MCP_PROGRESS_INTERVAL", 20.0)
 
+# A navigation or check whose current step has run this long returns
+# STILL RUNNING while the step keeps running; 0 never does. Only the target
+# theorem's steps and prefix items edited since the session first read the
+# file count; one that ran to its end in T before counts from 2T.
+SUSPECT_AFTER = env_seconds("HOL4_MCP_SUSPECT_AFTER", 60.0)
+
+# A call that returned STILL RUNNING and that no call claims (with wait=)
+# within this long is interrupted.
+ORPHAN_AFTER = env_seconds("HOL4_MCP_ORPHAN_AFTER", 300.0)
+
 # Dependency discovery before a detached build starts.
 DETACHED_DISCOVERY_TIMEOUT = int(env_seconds("HOL4_MCP_DETACHED_DISCOVERY_TIMEOUT", 1800))

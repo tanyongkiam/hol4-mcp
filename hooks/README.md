@@ -36,7 +36,7 @@ Status legend: ✅ shipped · 🚧 in progress · 📝 proposed (not yet impleme
 | H3  | ⏭     | PreToolUse            | `Write`                 | ~~Block writes to `~/.claude/memory/` containing project-specific anchors~~ — skipped (token fingerprint list is high-maintenance; not worth the upkeep for a placement rule the audit gates already catch on read) |
 | H4  | 📝     | PreToolUse            | `Edit\|Write\|MultiEdit` | Warn on `Resume` body starting with `‘Q’ by tac` (step-plan splits at `by`) |
 | H5  | ⏭     | PreToolUse            | `mcp__hol4__hol_check_proof` | ~~Block re-call after FAILED with no intervening `hol_state_at` (RULE C)~~ — skipped (H6 covers the failure-time nudge; the block-step needs per-session state that wasn't worth the machinery) |
-| H6  | ✅     | PostToolUse           | `mcp__hol4__hol_check_proof\|hol_state_at\|hol_goals` | On `FAILED` / `TIMEOUT` / `PROOF BROKEN`: the symptom-table hint for the failing tactic on every failure; the RULE C reminder only from the SECOND consecutive failure on the same theorem (per-session state; a pass or another theorem resets). Silent first failure with no matching row. Advisory only |
+| H6  | ✅     | PostToolUse           | `mcp__hol4__hol_check_proof\|hol_state_at\|hol_goals` | On `FAILED` / `TIMEOUT` / `PROOF BROKEN`: the symptom-table hint for the failing tactic on every failure; the RULE C reminder only from the SECOND consecutive failure on the same theorem (per-session state; a pass or another theorem resets; a `STILL RUNNING` or other non-verdict leaves it). Silent first failure with no matching row. Advisory only |
 | H7  | ✅     | PostToolUse           | `mcp__hol4__holmake`    | RULE A reminder on repeated builds of the same target within 30 min after an authored proof-block change. Assertion-only, translation-prefix-only, unrelated-file, timestamp-only and already-validated proof revisions are silent. Advisory only |
 | H8  | ✅     | PostToolUse           | `mcp__hol4__hol_state_at` | Inject cost-discipline reminder on any single `hol_state_at` call whose `replay` time ≥ 30s (stateless; cache hits and error paths skipped) |
 | H9  | ⏭     | PreToolUse            | `mcp__hol4__hol_restart` | ~~Default-block; CLAUDE.md says "effectively never"~~ — skipped (escape-hatch design too messy for the rare legitimate case; CLAUDE.md text is sufficient deterrent) |
@@ -161,6 +161,12 @@ A failure signature in the tool result: `TIMEOUT after Ns`, `Status: FAILED`,
 `Status: CHEAT (not verified)` is intentionally **not** a trigger — reaching a
 parked `cheat` is the expected result of the cheat-the-frontier pattern
 (hol4-proving skill RULE I), not a failure.
+
+A reply with no verdict on the proof (`STILL RUNNING:`, `REFUSED:`,
+`SUPERSEDED:`, `INTERRUPTED:`, `STOPPED:`, `WAIT EXPIRED:` —
+`hook_payload.is_non_verdict`) is neither a failure nor a pass: the hook exits
+without touching its state, so a STILL RUNNING between two failed checks does
+not reset the count. H25 skips such a reply the same way.
 
 Exact wording of the reminder lives in the hook (`REMINDER`); it is not
 duplicated here, so the two cannot drift.
