@@ -46,6 +46,8 @@ naming the variable.
 | `HOL4_MCP_HOLMAKE_TIMEOUT` | 600 | a synchronous `holmake`, when `timeout=` is not given |
 | `HOL4_MCP_MAX_HOLMAKE_TIMEOUT` | 1800 | the cap applied to `holmake`'s `timeout=` |
 | `HOL4_MCP_DETACHED_DISCOVERY_TIMEOUT` | 1800 | dependency discovery before a detached build starts |
+| `HOL4_MCP_MAX_BUILD_WAIT` | 86400 | the cap applied to `hol_build_status`'s `wait=` |
+| `HOL4_MCP_PROGRESS_INTERVAL` | 20 | seconds between the progress notifications a long call sends (0: none) |
 
 ## Installation
 

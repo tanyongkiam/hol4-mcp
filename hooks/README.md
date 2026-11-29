@@ -652,8 +652,8 @@ pre-grant `waiter ok`.
 A detached job that writes a log needs no waiter: its state is one read of
 that log, and a waiter's notification can only arrive between turns — when
 the log would have been read anyway. A detached MCP build is waited on with
-`hol_build_status(job, wait=100)`: one call blocks up to 100 s and shows the
-building theory's log tail. To wait on anything else, background the
+ONE `hol_build_status(job, wait=<seconds covering the build>)`, which returns
+when the job ends. To wait on anything else, background the
 command itself (Bash `run_in_background`) so the harness reports its exit.
 Rule source: global `~/.claude/CLAUDE.md` (every background job is
 time-limited; one mechanism per question). This is general shell policy,

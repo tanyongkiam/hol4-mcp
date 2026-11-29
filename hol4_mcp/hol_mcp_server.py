@@ -21,7 +21,7 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Optional
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import anyio
 
@@ -29,6 +29,7 @@ from .build_coordination import build_claims, claim_from_graph
 
 from . import _mcp_cancel_patch  # noqa: F401 — patches mcp SDK on import
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_context
 
 from .hol_session import HOLSession, HOLDIR, escape_sml_string
 from .hol_cursor import FileProofCursor, StateAtResult, _try_find_json_line
@@ -54,7 +55,7 @@ def _budget_doc(function):
     """Fill the `{NAME}` budget placeholders of a tool docstring."""
     doc = function.__doc__
     for name in ("STATE_AT_TIMEOUT", "HOLMAKE_TIMEOUT", "MAX_HOLMAKE_TIMEOUT",
-                 "DETACHED_DISCOVERY_TIMEOUT"):
+                 "DETACHED_DISCOVERY_TIMEOUT", "MAX_BUILD_WAIT"):
         doc = doc.replace("{" + name + "}", f"{getattr(budgets, name):g}")
     function.__doc__ = doc
     return function
@@ -161,6 +162,7 @@ async def _session_operation(key, tool=None):
             # Only the holder recovers. Cancelling a waiter must not interrupt
             # the operation it was waiting for. Shield MCP cancel scopes so
             # pipe recovery finishes before another request takes the lock.
+            _silenced_heartbeats.add(task)
             operation.recovering = True
             with anyio.CancelScope(shield=True):
                 state = await _recover_cancelled_operation(key, operation.intent)
@@ -254,6 +256,159 @@ def _serialized_session(parameter="session"):
                     entry.last_used = time.time()
         return serialized
     return decorate
+
+
+def _flag_file_saved_during(function):
+    """Append a notice when the session's file no longer holds the text the
+    call worked on: it was saved while the call ran, so the goals and
+    verdicts in the reply are about the earlier text."""
+    signature = inspect.signature(function)
+
+    @wraps(function)
+    async def flagged(*args, **kwargs):
+        result = await function(*args, **kwargs)
+        arguments = signature.bind(*args, **kwargs).arguments
+        entry = _sessions.get(arguments.get("session", signature.parameters["session"].default))
+        cursor = entry.cursor if entry is not None else None
+        if not isinstance(result, str) or cursor is None or not cursor._content_hash:
+            return result
+        try:
+            current = cursor._compute_hash(cursor.file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            return result
+        if current == cursor._content_hash:
+            return result
+        return (result + f"\n[{cursor.file.name} changed while this call ran: the "
+                f"goals and verdicts above are for the text it read; the next call "
+                f"reads the saved text]")
+    return flagged
+
+
+# Calls cancelled under a session guard. Their recovery runs shielded after
+# the cancel; when the client sent it, the request is retired and a
+# notification naming it would be a stray, so their heartbeat stops.
+_silenced_heartbeats = WeakSet()
+# Calls whose heartbeat is running, by task.
+_beating_tasks = WeakSet()
+
+
+def _request_live(request) -> bool:
+    """Whether the client still awaits `request`: a cancelled one is retired,
+    and a notification naming its progress token is a stray."""
+    in_flight = getattr(request.session, "_in_flight", None)
+    if in_flight is None:
+        return True
+    responder = in_flight.get(request.request_id)
+    return responder is not None and not getattr(responder, "_completed", False)
+
+
+def _heartbeat(describe=None):
+    """Send a progress notification every `budgets.PROGRESS_INTERVAL` seconds
+    while the call runs, saying how long it has run and, from
+    `describe(arguments, task)`, what it is doing. Each one resets the
+    client's idle timeout for the call and shows in its progress display. A
+    call whose client sent no progress token is unaffected. Outermost under
+    @mcp.tool(), so time spent waiting for a session guard is reported too."""
+    def decorate(function):
+        signature = inspect.signature(function)
+
+        @wraps(function)
+        async def beating(*args, **kwargs):
+            interval = budgets.PROGRESS_INTERVAL
+            try:
+                context = get_context()
+                request = context.request_context
+            except RuntimeError:     # not inside an MCP request
+                request = None
+            token = request.meta.progressToken if request and request.meta else None
+            task = asyncio.current_task()
+            if token is None or interval <= 0 or task in _beating_tasks:
+                # A tool another one calls (auto-init's hol_start) reports
+                # through its caller's heartbeat: one token, one sequence.
+                return await function(*args, **kwargs)
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            started = time.monotonic()
+            _beating_tasks.add(task)
+
+            async def beat():
+                while True:
+                    await asyncio.sleep(interval)
+                    # Not task.cancelling(): the call's own internal timeouts
+                    # raise it for a moment while the call runs normally.
+                    if task in _silenced_heartbeats or not _request_live(request):
+                        return
+                    elapsed = time.monotonic() - started
+                    try:
+                        detail = describe(bound.arguments, task) if describe else None
+                    except Exception:
+                        detail = None
+                    message = f"{function.__name__}: {elapsed:.0f}s" + (
+                        f"; {detail}" if detail else "")
+                    try:
+                        await context.report_progress(elapsed, None, message)
+                    except Exception:
+                        return
+
+            beater = asyncio.create_task(beat())
+            cancelled = False
+            try:
+                return await function(*args, **kwargs)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                _beating_tasks.discard(task)
+                beater.cancel()
+                if not cancelled:
+                    # No notification may follow the reply.
+                    await asyncio.wait({beater})
+        return beating
+    return decorate
+
+
+def _session_activity(parameter="session"):
+    """A heartbeat `describe` for a session tool: the guard it waits for, or
+    the cursor's active phase."""
+    def describe(arguments, task):
+        key = arguments.get(parameter)
+        operation = _session_operations.get(key)
+        if operation is not None and operation.owner not in (None, task):
+            return (f"waiting for session {key!r}, held by "
+                    f"{operation.tool or 'another call'}")
+        entry = _sessions.get(key)
+        phase = getattr(entry.cursor, "_phase", None) if entry is not None else None
+        if phase and phase.get("active"):
+            return (f"{_phase_description(phase)} "
+                    f"{time.perf_counter() - phase['started']:.0f}s into it.")
+        return None
+    return describe
+
+
+def _build_activity(job) -> str | None:
+    """What a running build job is building, from its log."""
+    if job is None or job.done.is_set():
+        return None
+    try:
+        text = _read_log_tail(job.log, 0)[0]
+    except OSError:
+        return None
+    lines = _progress_lines(job.claim.tags if job.claim is not None else {}, text)
+    return lines[0].strip("[]") if lines else "building"
+
+
+def _holmake_activity(arguments, task):
+    workdir = Path(arguments["workdir"]).resolve()
+    job = next((j for j in _build_jobs.values()
+                if j.workdir == workdir and j.target == arguments["target"]
+                and not j.done.is_set()), None)
+    if job is None:
+        return "dependency discovery, before the build starts"
+    return _build_activity(job)
+
+
+def _build_status_activity(arguments, task):
+    return _build_activity(_build_jobs.get(arguments["job"]))
 
 
 def _timeout_arg_error(timeout: float | None) -> str | None:
@@ -1249,6 +1404,7 @@ def _session_age(name: str) -> str:
 
 
 @mcp.tool()
+@_heartbeat(_session_activity("name"))
 @_serialized_session("name")
 @_serialized_session(None)
 async def hol_start(workdir: str, name: str = "default", env: dict = None,
@@ -1592,6 +1748,7 @@ def _check_proof_state_command(command: str) -> str | None:
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
 async def hol_send(command: str, timeout: int = 5, max_output: int = DEFAULT_MAX_OUTPUT, session: str = "default") -> str:
     """Send raw SML command to HOL session.
@@ -1686,6 +1843,7 @@ async def hol_send(command: str, timeout: int = 5, max_output: int = DEFAULT_MAX
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
 async def hol_search(
     query: str = None,
@@ -1752,6 +1910,7 @@ async def hol_search(
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
 @_budget_doc
 async def hol_goals(
@@ -2006,6 +2165,7 @@ async def hol_stop(session: str = "default") -> str:
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 async def hol_restart(session: str = "default") -> str:
     """Restart HOL session (stop + start, preserves workdir).
 
@@ -2056,6 +2216,7 @@ async def hol_restart(session: str = "default") -> str:
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
 async def hol_setenv(env: dict, session: str = "default") -> str:
     """Set environment variables for a HOL session and auto-restart to apply.
@@ -2325,6 +2486,7 @@ def _read_log_tail(path: Path, limit: int) -> tuple[str, bool]:
 
 
 @mcp.tool()
+@_heartbeat(_holmake_activity)
 @_budget_doc
 async def holmake(workdir: str, target: str = None, env: dict = None, log_limit: int = 1024, timeout: int = budgets.HOLMAKE_TIMEOUT, heap_size: int = 12288, jobs: int = None, detach: bool = False, trace_discovery: bool = False) -> str:
     """Run Holmake --qof in directory.
@@ -2347,8 +2509,10 @@ async def holmake(workdir: str, target: str = None, env: dict = None, log_limit:
               HOL4_MCP_HOLMAKE_JOBS in env, then the inherited environment;
               unset: Holmake's own default (parallel, with .hol/logs).
         detach: After dependency discovery, start the build in the background with
-                `job=<id>` and the log path; poll hol_build_status(job=...).
-                For builds longer than the synchronous budget — never a shell
+                `job=<id>` and the log path; then ONE hol_build_status(job=...,
+                wait=<seconds covering the build>) returns when it ends. For
+                builds longer than the synchronous budget; unlike a synchronous
+                build, it survives the call being aborted. Never a shell
                 `nohup Holmake` (hook H28), which nothing reports on.
                 Discovery has its own {DETACHED_DISCOVERY_TIMEOUT}-second safety
                 limit for detached jobs.
@@ -2644,8 +2808,9 @@ async def _start_detached_build(cmd: list[str], workdir_path: Path, proc_env: di
     asyncio.create_task(_reap())
     return (f"Build started in background: job={job_id} target={target or '(all)'} "
             f"workdir={workdir_path}\nlog={log}\n{trace_note}\n"
-            f"Poll hol_build_status(job=\"{job_id}\"); it reports running/done "
-            f"with the log tail, and cancel=True stops it.")
+            f"Wait for it with ONE hol_build_status(job=\"{job_id}\", wait=<seconds "
+            f"covering the whole build>): it returns when the job ends, with the "
+            f"verdict and log tail; cancel=True stops it.")
 
 
 async def _adopted_build_status(job: str, cancel: bool, tail: int, wait: int = 0) -> str:
@@ -2728,6 +2893,8 @@ async def _adopted_build_status(job: str, cancel: bool, tail: int, wait: int = 0
 
 
 @mcp.tool()
+@_heartbeat(_build_status_activity)
+@_budget_doc
 async def hol_build_status(job: str, cancel: bool = False, tail: int = 2000,
                            wait: int = 0, retire: bool = False) -> str:
     """Status of a detached holmake job (holmake(detach=True)).
@@ -2741,10 +2908,11 @@ async def hol_build_status(job: str, cancel: bool = False, tail: int = 2000,
                 may still be running. Ask the user first: only they know
                 whether the files were rebuilt since.
         tail: Bytes of log to include (default 2000, 0 to omit the log)
-        wait: Seconds to block for the job to end before reporting (0–100;
-              default 0). One call then covers up to 100 s of a long build
-              instead of a poll per turn; the bound keeps the call inside a
-              client's own tool timeout.
+        wait: Seconds to block for the job to end before reporting (0 to
+              {MAX_BUILD_WAIT}; default 0). The call returns as soon as the
+              job ends, so a wait sized to the whole build is one call, not
+              a poll per turn; it sends progress notifications while it
+              waits.
 
     Returns: job state with elapsed time, exit code and the log tail; a done
              job's line says `Build succeeded` or `Build failed` and
@@ -2769,7 +2937,7 @@ async def hol_build_status(job: str, cancel: bool = False, tail: int = 2000,
             return f"No coordination records of build={job} remain: nothing to retire."
         return (f"retired build={job}: moved {count} coordination records to {where}. "
                 f"Its files are no longer suspect; builds trust them as they are.")
-    wait = max(0, min(int(wait or 0), 100))
+    wait = max(0, min(int(wait or 0), budgets.MAX_BUILD_WAIT))
     entry = _build_jobs.get(job)
     if entry is None:
         return await _adopted_build_status(job, cancel, tail, wait)
@@ -3026,7 +3194,9 @@ async def _init_file_cursor(
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
+@_flag_file_saved_during
 @_budget_doc
 async def hol_state_at(
     line: int,
@@ -3520,7 +3690,9 @@ async def hol_state_at(
 
 
 @mcp.tool()
+@_heartbeat(_session_activity())
 @_serialized_session()
+@_flag_file_saved_during
 async def hol_check_proof(
     theorem: str,
     file: str = None,

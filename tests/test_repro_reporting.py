@@ -277,7 +277,7 @@ class _QuietSession:
         if "length (PolyML.SaveState.showHierarchy" in command:
             return "> val it = 3 : int"
         if "showHierarchy" in command:
-            return '> val it = ["state0", "heap", "base"] : string list'
+            return "MCPSAVE state0\nMCPSAVE heap\nMCPSAVE base\n> val it = () : unit"
         m = re.search(r'saveChild\s*\("([^"]+)"', command)
         if m:
             Path(m.group(1)).write_text("stub checkpoint")

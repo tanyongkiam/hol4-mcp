@@ -599,6 +599,10 @@ class FileProofCursor:
         self._reuse_key: dict | None = None
         self._reusable: dict[str, dict] = {}
         self._reused_state = False
+        # The deps and base saves' file stamps as this cursor wrote (or
+        # reused) them: the files are shared by the directory's scripts, so
+        # another script's session may since have saved over them.
+        self._save_stamps: dict[str, list] = {}
         self._since_savestate = self.SAVESTATE_EVERY - 1   # first checkpoint saves a file
         self._prefix_dirty = False
         # SaveState layout (_save_file): each per-theorem file's parent, the
@@ -797,8 +801,12 @@ class FileProofCursor:
         """HOL's working directory, then its loadPath, in search order."""
         workdir = Path(self.session.workdir).resolve()
         dirs = [workdir]
-        out = await self.session.send("!loadPath;", timeout=10)
-        for p in re.findall(r'"((?:[^"\\]|\\.)*)"', out):
+        # One line per entry: a printed list stops at PolyML.print_depth
+        # elements, and a holproject.toml project puts every project
+        # directory on the load path.
+        out = await self.session.send(
+            'List.app (fn d => print ("MCPDIR " ^ d ^ "\\n")) (!loadPath);', timeout=10)
+        for p in re.findall(r"^MCPDIR (.*)$", out, re.M):
             path = Path(p)
             dirs.append(path if path.is_absolute() else workdir / path)
         return list(dict.fromkeys(dirs))
@@ -1181,11 +1189,13 @@ class FileProofCursor:
     async def _hierarchy_list(self) -> list[str] | None:
         """The live heap's SaveState hierarchy, root first, or None if the
         reply does not state it."""
-        reply = await self.session.send('PolyML.SaveState.showHierarchy();', timeout=5)
-        if "val it" not in reply:
+        # One line per file: a printed list stops at PolyML.print_depth elements.
+        reply = await self.session.send(
+            'List.app (fn s => print ("MCPSAVE " ^ s ^ "\\n")) '
+            '(PolyML.SaveState.showHierarchy ());', timeout=5)
+        if _is_hol_error(reply) or "val it" not in reply:
             return None
-        return [re.sub(r'\\(["\\])', r'\1', s)
-                for s in re.findall(r'"((?:[^"\\]|\\.)*)"', reply)]
+        return re.findall(r"^MCPSAVE (.*)$", reply, re.M)
 
     async def _save_file(self, path: Path, anchor_ok: bool = False) -> str | None:
         """saveChild the live heap to `path`: as a child of the base when
@@ -1257,6 +1267,7 @@ class FileProofCursor:
             return False
 
         self._base_checkpoint_saved = True
+        self._note_save_stamp(self._base_checkpoint_path)
         self._base_depth = depth + 1
         self._last_anchor_bytes = (self._base_checkpoint_path.stat().st_size
                                    if self._base_checkpoint_path.exists() else 0)
@@ -1288,7 +1299,15 @@ class FileProofCursor:
             return False
 
         self._deps_checkpoint_saved = True
+        self._note_save_stamp(self._deps_checkpoint_path)
         return True
+
+    def _note_save_stamp(self, path: Path) -> None:
+        stamp = self._artifact_stamp(path)
+        if stamp is None:
+            self._save_stamps.pop(str(path), None)
+        else:
+            self._save_stamps[str(path)] = list(stamp)
 
     async def _restore_to_deps(self) -> bool:
         """Restore session to deps-only state (no file content).
@@ -1630,6 +1649,13 @@ class FileProofCursor:
         if (self._reuse_key is None or not self._deps_checkpoint_saved
                 or self._deps_checkpoint_path is None or self._base_checkpoint_path is None):
             return set()
+        stamps = {str(p): self._save_stamps.get(str(p))
+                  for p in (self._deps_checkpoint_path, self._base_checkpoint_path)}
+        if None in stamps.values() or any(
+                self._artifact_stamp(Path(p)) != tuple(s) for p, s in stamps.items()):
+            # Saved over since this cursor wrote them.
+            self.forget_reusable_state()
+            return set()
         best = None
         for name, entry in self._reusable.items():
             held = self._checkpoints.get(name)
@@ -1650,7 +1676,8 @@ class FileProofCursor:
                 chain.append([node, parent])
                 node = parent
         index = {"key": self._reuse_key, "deps": str(self._deps_checkpoint_path),
-                 "base": str(self._base_checkpoint_path), "context": best, "chain": chain}
+                 "base": str(self._base_checkpoint_path), "stamps": stamps,
+                 "context": best, "chain": chain}
         try:
             self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
             self._reuse_index_path().write_text(json.dumps(index))
@@ -1675,11 +1702,13 @@ class FileProofCursor:
             index = json.loads(self._reuse_index_path().read_text())
             key = index["key"]
             deps_path, base_path = Path(index["deps"]), Path(index["base"])
+            stamps = {p: tuple(index["stamps"][str(p)]) for p in (deps_path, base_path)}
         except (OSError, ValueError, KeyError, TypeError):
             return None
         if (key.get("script") != str(self.file.resolve()) or key.get("hol") != _hol_stamp()
                 or key.get("helpers") != _helpers_hash() or key.get("deps") != sorted(deps)
-                or not deps_path.exists() or not base_path.exists()):
+                # Saved over since the index was written.
+                or any(self._artifact_stamp(p) != s for p, s in stamps.items())):
             return None
         if self._module_stamps(key["modules"], await self._load_dirs()) != key["modules"]:
             return None
@@ -1704,6 +1733,7 @@ class FileProofCursor:
             "drop_all ();", timeout=30)
         self._deps_checkpoint_path, self._deps_checkpoint_saved = deps_path, True
         self._base_checkpoint_path, self._base_checkpoint_saved = base_path, True
+        self._save_stamps = {str(p): list(s) for p, s in stamps.items()}
         hierarchy = await self._hierarchy_list() or []
         mine = [h for h in hierarchy if Path(h).parent == self._checkpoint_dir]
         self._base_depth = hierarchy.index(mine[0]) + 1 if mine else None

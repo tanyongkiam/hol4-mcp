@@ -4,6 +4,7 @@ saved states of the script when nothing they depend on changed — the same
 reloading the dependencies and replaying the prefix; any such change, and a
 fresh check, loads cold."""
 import os
+import re
 import time
 
 import pytest
@@ -92,6 +93,110 @@ async def test_a_changed_dependency_loads_cold(tmp_path, monkeypatch, every_theo
         state = await _into_t6(script, session)
         assert "=== Goal" in state and "Reused" not in state, state
         assert _runs(log) == 10
+    finally:
+        await srv.hol_stop(session=session)
+
+
+def _theory(directory, name, ancestors="", body="Theorem {n}_thm:\n  T\nProof\n  simp[]\nQED\n"):
+    header = f"Theory {name}\n" + (f"Ancestors\n  {ancestors}\n" if ancestors else "")
+    path = directory / f"{name}Script.sml"
+    path.write_text(header + "\n" + body.format(n=name))
+    return path
+
+
+async def test_another_script_of_the_directory_cannot_stand_in_for_the_saved_state(tmp_path):
+    """Scripts of one directory share its checkpoint directory: a session of
+    one must not leave another's saved dependency state holding its deps."""
+    _theory(tmp_path, "up")
+    a = _theory(tmp_path, "a", ancestors="up")
+    built = await srv.holmake(str(tmp_path), target="aTheory", timeout=300)
+    assert "Build succeeded" in built, built
+    b = _theory(tmp_path, "b", ancestors="a")
+    session = "reuse_sibling"
+    try:
+        for script in (a, b, a):
+            state = await srv.hol_state_at(line=_line(script, "Proof") + 1, col=3,
+                                           file=str(script), session=session)
+            assert "=== Goal" in state and "already exists" not in state, state
+    finally:
+        await srv.hol_stop(session=session)
+
+
+async def test_a_rebuilt_ancestor_in_another_directory_loads_cold(tmp_path):
+    """Navigating in a script, then in its ancestor's directory, rebuilding the
+    ancestor with a changed definition and coming back: the definition the
+    session holds is the rebuilt one."""
+    up = _theory(tmp_path, "up", body="Definition c_def:\n  c = (1:num)\nEnd\n\n"
+                 "Theorem c_thm:\n  c = c\nProof\n  simp[]\nQED\n")
+    built = await srv.holmake(str(tmp_path), target="upTheory", timeout=300)
+    assert "Build succeeded" in built, built
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "Holmakefile").write_text("INCLUDES = ..\n")
+    down = _theory(sub, "down", ancestors="up",
+                   body="Theorem down_thm:\n  c = c\nProof\n  simp[]\nQED\n")
+    session = "reuse_rebuilt"
+    try:
+        line = _line(down, "Proof") + 1
+        assert "=== Goal" in await srv.hol_state_at(line=line, col=3, file=str(down),
+                                                    session=session)
+        state = await srv.hol_state_at(line=_line(up, "Proof") + 1, col=3, file=str(up),
+                                       session=session)
+        assert "ERROR" not in state, state
+        up.write_text(up.read_text().replace("(1:num)", "(2:num)"))
+        built = await srv.holmake(str(tmp_path), target="upTheory", timeout=300)
+        assert "Build succeeded" in built, built
+        state = await srv.hol_state_at(line=line, col=3, file=str(down), session=session)
+        assert "=== Goal" in state, state
+        held = await srv.hol_send("concl upTheory.c_def;", session=session)
+        assert "“c = 2”" in held, (state, held)
+    finally:
+        await srv.hol_stop(session=session)
+
+
+async def test_an_ancestor_deep_in_a_long_load_path_is_stamped(tmp_path):
+    """A project with more load-path entries than Poly/ML prints of a list
+    (holproject.toml puts every project directory there): rebuilding an
+    ancestor found past that point loads cold, with the rebuilt definition."""
+    updir = tmp_path / "updir"
+    updir.mkdir()
+    up = _theory(updir, "up", body="Definition c_def:\n  c = (1:num)\nEnd\n")
+    built = await srv.holmake(str(updir), target="upTheory", timeout=300)
+    assert "Build succeeded" in built, built
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    fillers = [f"../d{i:03d}" for i in range(120)]
+    for filler in fillers:
+        (sub / filler).resolve().mkdir()
+    (sub / "Holmakefile").write_text("INCLUDES = " + " ".join([*fillers, "../updir"]) + "\n")
+    down = _theory(sub, "down", ancestors="up",
+                   body="Theorem down_thm:\n  c = c\nProof\n  simp[]\nQED\n")
+    session = "reuse_deep"
+    line = _line(down, "Proof") + 1
+    try:
+        assert "=== Goal" in await srv.hol_state_at(line=line, col=3, file=str(down),
+                                                    session=session)
+        where = await srv.hol_send(
+            'SOME (Lib.index (String.isSuffix "updir") (!loadPath), length (!loadPath)) '
+            'handle _ => NONE;', session=session)
+        found = re.search(r"SOME \((\d+), (\d+)\)", where)
+        assert found and int(found.group(1)) >= 100, where
+        await srv.hol_stop(session=session)
+        up.write_text(up.read_text().replace("(1:num)", "(2:num)"))
+        built = await srv.holmake(str(updir), target="upTheory", timeout=300)
+        assert "Build succeeded" in built, built
+        state = await srv.hol_state_at(line=line, col=3, file=str(down), session=session)
+        assert "=== Goal" in state and "Reused" not in state, state
+        held = await srv.hol_send("concl upTheory.c_def;", session=session)
+        assert "“c = 2”" in held, held
+        # A rebuild while the session is live is detected the same way.
+        up.write_text(up.read_text().replace("(2:num)", "(3:num)"))
+        built = await srv.holmake(str(updir), target="upTheory", timeout=300)
+        assert "Build succeeded" in built, built
+        state = await srv.hol_state_at(line=line, col=3, file=str(down), session=session)
+        assert "ancestor upTheory rebuilt" in state, state
+        held = await srv.hol_send("concl upTheory.c_def;", session=session)
+        assert "“c = 3”" in held, held
     finally:
         await srv.hol_stop(session=session)
 

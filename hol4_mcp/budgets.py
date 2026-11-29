@@ -62,5 +62,14 @@ def dep_load_timeout() -> float:
 HOLMAKE_TIMEOUT = int(env_seconds("HOL4_MCP_HOLMAKE_TIMEOUT", 600))
 MAX_HOLMAKE_TIMEOUT = int(env_seconds("HOL4_MCP_MAX_HOLMAKE_TIMEOUT", 1800))
 
+# Longest hol_build_status(wait=) accepted: a wait sized to the whole build
+# returns when the job ends.
+MAX_BUILD_WAIT = int(env_seconds("HOL4_MCP_MAX_BUILD_WAIT", 86400))
+
+# Seconds between the progress notifications a long call sends; 0 sends none.
+# Each resets the client's idle timeout for the call (Claude Code aborts a
+# stdio call that sends nothing for 30 minutes).
+PROGRESS_INTERVAL = env_seconds("HOL4_MCP_PROGRESS_INTERVAL", 20.0)
+
 # Dependency discovery before a detached build starts.
 DETACHED_DISCOVERY_TIMEOUT = int(env_seconds("HOL4_MCP_DETACHED_DISCOVERY_TIMEOUT", 1800))

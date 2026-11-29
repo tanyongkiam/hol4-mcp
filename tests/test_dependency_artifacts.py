@@ -9,7 +9,7 @@ import pytest
 from hol4_mcp.hol_cursor import FileProofCursor
 
 
-def cursor_at(tmp_path, load_path='val it = [] : string list'):
+def cursor_at(tmp_path, load_path='val it = () : unit'):
     session = SimpleNamespace(workdir=tmp_path, send=AsyncMock(return_value=load_path))
     return FileProofCursor(tmp_path / "targetScript.sml", session)
 
@@ -51,7 +51,7 @@ async def test_relative_loadpath_and_shadowing(tmp_path):
     depdir = tmp_path / "deps"
     depdir.mkdir()
     (depdir / "ancestorTheory.uo").write_text("built")
-    cursor = cursor_at(tmp_path, 'val it = ["deps"] : string list')
+    cursor = cursor_at(tmp_path, 'MCPDIR deps\nval it = () : unit')
     await cursor._record_dep_artifacts(["ancestorTheory"])
     assert cursor._check_dep_artifacts() is None
     assert cursor._dep_artifacts["ancestorTheory"][depdir / "ancestorTheory.uo"]
@@ -87,12 +87,10 @@ async def test_dangling_symlink_target_appearance_detected(tmp_path, link_before
 
 
 async def test_warm_absence_checks_scale_with_directories_not_candidates(tmp_path, monkeypatch):
-    import json
-
-    dirs = [tmp_path / f"dir{i}" for i in range(40)]
+    dirs =[tmp_path / f"dir{i}" for i in range(40)]
     for directory in dirs:
         directory.mkdir()
-    cursor = cursor_at(tmp_path, 'val it = ' + json.dumps(list(map(str, dirs))))
+    cursor = cursor_at(tmp_path, "".join(f"MCPDIR {d}\n" for d in dirs) + "val it = () : unit")
     artifact = tmp_path / "existingTheory.uo"
     artifact.write_text("built")
     past = time.time() - 10          # directories last modified well before the snapshot
